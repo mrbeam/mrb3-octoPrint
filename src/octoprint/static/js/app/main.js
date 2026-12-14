@@ -260,6 +260,18 @@ $(function () {
     //~~ Initialize PNotify
 
     PNotify.prototype.options.styling = "bootstrap2";
+    // Only Font Awesome 6 is loaded: replace PNotify's Font Awesome 3 icon classes.
+    $.extend(PNotify.styling.bootstrap2, {
+        notice_icon: "fa-solid fa-circle-exclamation",
+        info_icon: "fa-solid fa-circle-info",
+        success_icon: "fa-solid fa-circle-check",
+        error_icon: "fa-solid fa-triangle-exclamation",
+        closer: "fa-solid fa-xmark",
+        pin_up: "fa-solid fa-pause",
+        pin_down: "fa-solid fa-play",
+        hi_hnd: "fa-solid fa-chevron-down",
+        athing: "fa-solid fa-arrows-rotate"
+    });
     PNotify.prototype.options.mouse_reset = false;
     PNotify.prototype.options.stack.firstpos1 = 40 + 20; // navbar + 20
     PNotify.prototype.options.stack.firstpos2 = 20;
