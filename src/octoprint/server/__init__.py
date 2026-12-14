@@ -1390,6 +1390,7 @@ class Server(object):
         def before_request():
             # WORKAROUND FOR WERKZEUG 3.x 'int object has no strip' error
             from flask import request
+
             if "CONTENT_LENGTH" in request.environ:
                 request.environ["CONTENT_LENGTH"] = str(request.environ["CONTENT_LENGTH"])
 
@@ -1763,7 +1764,6 @@ class Server(object):
         # make sure all before/after_request hook results are attached as well
         self._add_plugin_request_handlers_to_blueprints(*blueprints.values())
 
-
         # All blueprint setup, including plugin request hooks, must precede
         # registration: Flask copies the handlers into the application here.
         for url_prefix, blueprint in blueprints.items():
@@ -1852,6 +1852,7 @@ class Server(object):
 
         # FORCE ABSOLUTE PATH
         import os
+
         asset_folder = plugin.get_asset_folder()
         if not os.path.isabs(asset_folder):
             asset_folder = os.path.abspath(asset_folder)
@@ -1859,8 +1860,8 @@ class Server(object):
         blueprint = Blueprint(
             blueprint_name,
             plugin.__module__,
-            static_folder=asset_folder, # Use the absolute path
-            static_url_path="/static"
+            static_folder=asset_folder,  # Use the absolute path
+            static_url_path="/static",
         )
 
         # This tag is REQUIRED for the flask.py fix above
@@ -2099,9 +2100,6 @@ class Server(object):
             "css/bootstrap-modal.css",
             "css/bootstrap-slider.css",
             "css/bootstrap-tabdrop.css",
-            "vendor/font-awesome-3.2.1/css/font-awesome.min.css",
-            "vendor/font-awesome-5.15.1/css/all.min.css",
-            "vendor/font-awesome-5.15.1/css/v4-shims.min.css",
             "css/jquery.fileupload-ui.css",
             "css/pnotify.core.min.css",
             "css/pnotify.buttons.min.css",
@@ -2186,7 +2184,7 @@ class Server(object):
             js_plugins_bundle = Bundle(
                 *js_plugins.values(),
                 output="webassets/packed_plugins.js",
-                filters=",".join(js_plugin_filters)
+                filters=",".join(js_plugin_filters),
             )
 
         js_app_bundle = Bundle(
@@ -2199,7 +2197,7 @@ class Server(object):
         js_client_core_bundle = Bundle(
             *clientjs_core,
             output="webassets/packed_client_core.js",
-            filters=",".join(js_filters)
+            filters=",".join(js_filters),
         )
 
         if len(clientjs_plugins) == 0:
@@ -2208,7 +2206,7 @@ class Server(object):
             js_client_plugins_bundle = Bundle(
                 *clientjs_plugins.values(),
                 output="webassets/packed_client_plugins.js",
-                filters=",".join(js_plugin_filters)
+                filters=",".join(js_plugin_filters),
             )
 
         js_client_bundle = Bundle(
@@ -2239,7 +2237,7 @@ class Server(object):
             css_core_bundle = Bundle(
                 *css_core,
                 output="webassets/packed_core.css",
-                filters=",".join(css_filters)
+                filters=",".join(css_filters),
             )
 
         if len(css_plugins) == 0:
@@ -2248,7 +2246,7 @@ class Server(object):
             css_plugins_bundle = Bundle(
                 *css_plugins,
                 output="webassets/packed_plugins.css",
-                filters=",".join(css_filters)
+                filters=",".join(css_filters),
             )
 
         css_app_bundle = Bundle(
@@ -2273,7 +2271,7 @@ class Server(object):
             less_core_bundle = Bundle(
                 *less_core,
                 output="webassets/packed_core.less",
-                filters=",".join(less_filters)
+                filters=",".join(less_filters),
             )
 
         if len(less_plugins) == 0:
@@ -2282,7 +2280,7 @@ class Server(object):
             less_plugins_bundle = Bundle(
                 *less_plugins,
                 output="webassets/packed_plugins.less",
-                filters=",".join(less_filters)
+                filters=",".join(less_filters),
             )
 
         less_app_bundle = Bundle(
@@ -2573,10 +2571,10 @@ class Server(object):
             permission = PluginOctoPrintPermission(
                 permission_name(plugin_info.name, definition),
                 description,
+                *roles_and_permissions,
                 plugin=plugin_info.key,
                 dangerous=dangerous,
                 default_groups=default_groups,
-                *roles_and_permissions
             )
             setattr(
                 octoprint.access.permissions.Permissions,
@@ -2584,10 +2582,10 @@ class Server(object):
                 PluginOctoPrintPermission(
                     permission_name(plugin_info.name, definition),
                     description,
+                    *roles_and_permissions,
                     plugin=plugin_info.key,
                     dangerous=dangerous,
                     default_groups=default_groups,
-                    *roles_and_permissions
                 ),
             )
 

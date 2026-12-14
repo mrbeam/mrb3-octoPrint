@@ -59,7 +59,7 @@ $(function () {
                     title: gettext("Printer Notification"),
                     text: data.message,
                     hide: false,
-                    icon: "fa fa-bell-o",
+                    icon: "fa-regular fa-bell",
                     buttons: {
                         sticker: false,
                         closer: true
