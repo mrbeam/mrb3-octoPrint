@@ -515,6 +515,32 @@ class InvalidYaml(InvalidSettings):
         return message
 
 
+class UnreadableConfig(InvalidSettings):
+    """The configuration file exists but cannot be read (permissions, I/O error)."""
+
+    def __init__(self, file, error):
+        self.file = file
+        self.error = error
+
+    def __str__(self):
+        return "The configuration file {} cannot be read: {}".format(
+            self.file, self.error
+        )
+
+
+class InvalidConfigContent(InvalidSettings):
+    """The configuration file was read but holds no settings mapping."""
+
+    def __init__(self, file, reason):
+        self.file = file
+        self.reason = reason
+
+    def __str__(self):
+        return "The configuration file {} holds no settings: {}".format(
+            self.file, self.reason
+        )
+
+
 class DuplicateFolderPaths(InvalidSettings):
     def __init__(self, folders):
         self.folders = folders
@@ -692,6 +718,28 @@ class Settings(object):
 
     OVERLAY_KEY = "__overlay__"
 
+    # Mr Beam: config.yaml recovery (see load()).
+    #
+    # <configfile>.lastgood   last known-good copy, written after every
+    #                         successful load or save
+    # config.backup           master backup, written after each successful
+    #                         startup (see backup_master())
+    # factory config          read-only file from the image
+    # <configfile>.corrupt-*  broken files moved aside, never deleted
+    #
+    # A recovery is only logged (octoprint.log, ERROR), the user is not
+    # notified.
+    LAST_GOOD_SUFFIX = ".lastgood"
+    CORRUPT_SUFFIX = ".corrupt-"
+    MASTER_BACKUP_EXT = "backup"
+    FACTORY_CONFIG_ENV = "OCTOPRINT_FACTORY_CONFIG"
+    FACTORY_CONFIG_DEFAULT = "/usr/share/mrbeam/octoprint/config.yaml.factory"
+
+    RECOVERY_SOURCE_LAST_GOOD = "last_good_backup"
+    RECOVERY_SOURCE_MASTER = "master_backup"
+    RECOVERY_SOURCE_FACTORY = "factory_default"
+    RECOVERY_SOURCE_DEFAULTS = "builtin_defaults"
+
     def __init__(self, configfile=None, basedir=None, overlays=None):
         self._logger = logging.getLogger(__name__)
 
@@ -711,6 +759,12 @@ class Settings(object):
         self._last_config_hash = None
         self._last_effective_hash = None
         self._mtime = None
+
+        self._last_good_digest = None
+        # set when even recovery found nothing usable: then the backups must
+        # not be replaced by the near-empty config we run with
+        self._backups_frozen = False
+        self._recovery_info = None
 
         self._get_preprocessors = {"controls": self._process_custom_controls}
         self._set_preprocessors = {}
@@ -1023,37 +1077,329 @@ class Settings(object):
     # ~~ load and save
 
     def load(self, migrate=False):
-        if os.path.exists(self._configfile) and os.path.isfile(self._configfile):
-            with io.open(self._configfile, "rt", encoding="utf-8", errors="replace") as f:
-                try:
-                    self._config = yaml.safe_load(f)
-                    self._mtime = self.last_modified
+        """
+        Loads ``config.yaml``.
 
-                except yaml.YAMLError as e:
-                    details = str(e)
+        Mr Beam: a config.yaml that cannot be read, cannot be parsed or holds
+        no settings mapping does not stop OctoPrint. It is moved aside as
+        ``config.yaml.corrupt-<timestamp>`` and the config is restored from,
+        in this order, the last known-good backup, the master backup, the
+        factory default of the image, or else the built-in defaults.
+        """
+        try:
+            result = self._read_config_file(self._configfile)
+        except InvalidSettings as e:
+            config = self._recover_config(e)
+        else:
+            if result is None:
+                # no config.yaml at all: restore if we have something to
+                # restore from, else this is a fresh basedir
+                config = self._recover_config(None)
+            else:
+                config, raw = result
+                self._mtime = self.last_modified
+                self._store_last_good(raw)
 
-                    if hasattr(e, "problem_mark"):
-                        line = e.problem_mark.line
-                        column = e.problem_mark.column
-                    else:
-                        line = None
-                        column = None
-
-                    raise InvalidYaml(
-                        self._configfile,
-                        details=details,
-                        line=line,
-                        column=column,
-                    )
-
-        # changed from else to handle cases where the file exists, but is empty / 0 bytes
-        if not self._config or not isinstance(self._config, dict):
-            self._config = {}
+        self._config = config if isinstance(config, dict) else {}
 
         if migrate:
             self._migrate_config()
 
         self._forget_hashes()
+
+    # ~~ config.yaml recovery (Mr Beam)
+
+    @property
+    def _last_good_path(self):
+        return self._configfile + self.LAST_GOOD_SUFFIX
+
+    @property
+    def _master_backup_path(self):
+        name, _ = os.path.splitext(os.path.basename(self._configfile))
+        return os.path.join(
+            os.path.dirname(self._configfile),
+            "{}.{}".format(name, self.MASTER_BACKUP_EXT),
+        )
+
+    @classmethod
+    def _factory_config_path(cls):
+        return os.environ.get(cls.FACTORY_CONFIG_ENV, cls.FACTORY_CONFIG_DEFAULT)
+
+    @staticmethod
+    def _parse_config(path, raw):
+        """
+        Parses the raw bytes of a config file.
+
+        Returns:
+            dict: the settings
+
+        Raises:
+            InvalidYaml: the file is no valid YAML
+            InvalidConfigContent: the file holds no settings mapping
+        """
+        if not raw.strip():
+            raise InvalidConfigContent(path, "the file is empty")
+        if b"\x00" in raw:
+            raise InvalidConfigContent(path, "the file contains NUL bytes")
+
+        try:
+            config = yaml.safe_load(raw.decode("utf-8", errors="replace"))
+        except yaml.YAMLError as e:
+            line = column = None
+            if getattr(e, "problem_mark", None) is not None:
+                line = e.problem_mark.line
+                column = e.problem_mark.column
+            raise InvalidYaml(path, details=str(e), line=line, column=column)
+        except Exception as e:
+            raise InvalidConfigContent(path, "the parser failed: {!r}".format(e))
+
+        if not isinstance(config, dict):
+            raise InvalidConfigContent(
+                path,
+                "the top level is {} instead of a mapping".format(
+                    type(config).__name__
+                ),
+            )
+        if not config:
+            raise InvalidConfigContent(path, "the mapping is empty")
+        return config
+
+    def _read_config_file(self, path):
+        """
+        Reads and validates a config file.
+
+        Returns:
+            tuple: ``(config, raw)``, or None if there is no file at ``path``
+
+        Raises:
+            InvalidSettings: the file cannot be read or holds no settings
+        """
+        if not os.path.lexists(path):
+            return None
+        if not os.path.isfile(path):
+            raise UnreadableConfig(path, "it is not a regular file")
+        try:
+            with io.open(path, "rb") as f:
+                raw = f.read()
+        except (IOError, OSError) as e:
+            raise UnreadableConfig(path, e)
+        return self._parse_config(path, raw), raw
+
+    @staticmethod
+    def _write_file_durably(path, raw):
+        with atomic_write(
+            path,
+            mode="wb",
+            prefix="octoprint-config-",
+            suffix=".tmp",
+            permissions=0o600,
+            max_permissions=0o666,
+        ) as f:
+            f.write(raw)
+            f.flush()
+            os.fsync(f.fileno())
+
+    def _store_last_good(self, raw):
+        """Writes ``raw``, a config that was just loaded fine, as last known-good backup."""
+        import hashlib
+
+        if self._backups_frozen:
+            return
+
+        digest = hashlib.sha256(raw).hexdigest()
+        if digest == self._last_good_digest:
+            return
+
+        path = self._last_good_path
+        try:
+            if self._last_good_digest is None and os.path.isfile(path):
+                with io.open(path, "rb") as f:
+                    if hashlib.sha256(f.read()).hexdigest() == digest:
+                        self._last_good_digest = digest
+                        return
+
+            self._write_file_durably(path, raw)
+            self._last_good_digest = digest
+        except Exception:
+            self._logger.exception(
+                "Could not write the last known-good config backup {}".format(path)
+            )
+
+    def _move_aside(self, timestamp):
+        """Moves the broken config file aside. It is never deleted."""
+        import shutil
+
+        target = "{}{}{}".format(self._configfile, self.CORRUPT_SUFFIX, timestamp)
+        counter = 1
+        while os.path.lexists(target):
+            target = "{}{}{}-{}".format(
+                self._configfile, self.CORRUPT_SUFFIX, timestamp, counter
+            )
+            counter += 1
+
+        try:
+            os.rename(self._configfile, target)
+            return target
+        except OSError:
+            if not os.path.lexists(self._configfile):
+                # another process (e.g. a second OctoPrint instance still
+                # shutting down) moved it aside first
+                self._logger.error(
+                    "{} was already moved aside by another process".format(
+                        self._configfile
+                    )
+                )
+                return None
+            self._logger.exception(
+                "Could not move {} aside to {}, trying to copy it".format(
+                    self._configfile, target
+                )
+            )
+        try:
+            shutil.copy2(self._configfile, target)
+            return target
+        except Exception:
+            # nothing we can read, so nothing we could keep
+            self._logger.exception(
+                "Could not copy {} to {} either".format(self._configfile, target)
+            )
+            return None
+
+    def _recovery_candidates(self):
+        return [
+            (self.RECOVERY_SOURCE_LAST_GOOD, self._last_good_path),
+            (self.RECOVERY_SOURCE_MASTER, self._master_backup_path),
+            (self.RECOVERY_SOURCE_FACTORY, self._factory_config_path()),
+        ]
+
+    def _recover_config(self, error):
+        """
+        Restores the config after ``error`` (None: config.yaml is missing).
+
+        Returns:
+            dict: the config to run with; never raises
+        """
+        timestamp = time.strftime("%Y%m%d-%H%M%S")
+        corrupt_file = None
+
+        if error is not None:
+            self._logger.error(
+                "{} cannot be used, restoring it. Cause: {}".format(
+                    self._configfile, error
+                )
+            )
+            corrupt_file = self._move_aside(timestamp)
+            if corrupt_file:
+                self._logger.error(
+                    "The broken config file was kept as {}".format(corrupt_file)
+                )
+
+        for source, path in self._recovery_candidates():
+            try:
+                result = self._read_config_file(path)
+            except InvalidSettings as e:
+                self._logger.error(
+                    "Cannot restore from the {} {}: {}".format(source, path, e)
+                )
+                continue
+            if result is None:
+                continue
+
+            config, raw = result
+            try:
+                self._write_file_durably(self._configfile, raw)
+                self._mtime = self.last_modified
+                self._store_last_good(raw)
+            except Exception:
+                self._logger.exception(
+                    "Could not write the restored config to {}, running with it "
+                    "from memory only".format(self._configfile)
+                )
+
+            self._logger.error(
+                "Restored {} from the {} {}".format(self._configfile, source, path)
+            )
+            self._record_recovery(error, source, path, corrupt_file, timestamp)
+            return config
+
+        if error is None:
+            # fresh basedir, nothing to restore
+            return {}
+
+        self._logger.error(
+            "Found no usable backup or factory config, starting with the "
+            "built-in defaults. Backups stay untouched until the next restart."
+        )
+        self._backups_frozen = True
+        self._record_recovery(
+            error, self.RECOVERY_SOURCE_DEFAULTS, None, corrupt_file, timestamp
+        )
+        return {}
+
+    def _record_recovery(self, error, source, source_path, corrupt_file, timestamp):
+        if error is None:
+            cause, reason = "missing", "{} does not exist".format(self._configfile)
+        elif isinstance(error, InvalidYaml):
+            cause, reason = "invalid_yaml", str(error)
+        elif isinstance(error, UnreadableConfig):
+            cause, reason = "unreadable", str(error)
+        elif isinstance(error, InvalidConfigContent):
+            cause, reason = "invalid_content", str(error)
+        else:
+            cause, reason = "unknown", str(error)
+
+        self._recovery_info = {
+            "time": timestamp,
+            "cause": cause,
+            "reason": reason,
+            "source": source,
+            "source_file": source_path,
+            "corrupt_file": corrupt_file,
+        }
+
+    def get_config_recovery(self):
+        """
+        Returns:
+            dict: the last config recovery of this process, else None. Keys:
+            time, cause, reason, source, source_file, corrupt_file.
+        """
+        return dict(self._recovery_info) if self._recovery_info else None
+
+    def backup_master(self):
+        """
+        Writes the master backup ``config.backup`` from config.yaml, but only
+        if config.yaml is a valid config: a broken config.yaml never replaces it.
+
+        Returns:
+            str: path of the backup, or None if none was written
+        """
+        if self._backups_frozen:
+            self._logger.warning(
+                "Not writing the master config backup, running with built-in defaults"
+            )
+            return None
+
+        try:
+            result = self._read_config_file(self._configfile)
+        except InvalidSettings as e:
+            self._logger.error(
+                "Not writing the master config backup, config.yaml is invalid: {}".format(
+                    e
+                )
+            )
+            return None
+        if result is None:
+            return None
+
+        path = self._master_backup_path
+        try:
+            self._write_file_durably(path, result[1])
+        except Exception:
+            self._logger.exception(
+                "Could not write the master config backup {}".format(path)
+            )
+            return None
+        return path
 
     def load_overlays(self, overlays, migrate=True):
         for overlay in overlays:
@@ -1693,6 +2039,10 @@ class Settings(object):
                     indent=2,
                     allow_unicode=True,
                 )
+                # Mr Beam: on power loss a renamed but unsynced file can end
+                # up empty, so sync it before atomic_write moves it in place
+                configFile.flush()
+                os.fsync(configFile.fileno())
                 self._dirty = False
         except Exception:
             self._logger.exception("Error while saving config.yaml!")

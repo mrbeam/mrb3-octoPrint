@@ -70,6 +70,19 @@ def run_server(
 
             logger.info(get_divider_line("-"))
 
+        # Mr Beam: the recovery was logged before logging was set up, and
+        # that early output does not reliably reach octoprint.log, so log it
+        # again here
+        get_recovery = getattr(kwargs.get("settings"), "get_config_recovery", None)
+        if callable(get_recovery):
+            recovery = get_recovery()
+            if recovery:
+                logger.error(
+                    "config.yaml was restored during startup: cause={cause}, "
+                    "source={source} ({source_file}), broken file kept as "
+                    "{corrupt_file}. {reason}".format(**recovery)
+                )
+
         from octoprint import urllib3_ssl
 
         if not urllib3_ssl:
