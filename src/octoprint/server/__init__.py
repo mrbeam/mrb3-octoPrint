@@ -1207,8 +1207,9 @@ class Server(object):
                 self._settings.setBoolean(["server", "incompleteStartup"], False)
                 self._settings.save()
 
-                # make a backup of the current config
-                self._settings.backup(ext="backup")
+                # make a backup of the current config (Mr Beam: the master
+                # backup, only written from a valid config.yaml)
+                self._settings.backup_master()
 
                 # when we are through with that we also run our preemptive cache
                 if settings().getBoolean(["devel", "cache", "preemptive"]):
