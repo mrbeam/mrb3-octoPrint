@@ -600,7 +600,9 @@ class Server(object):
 
         pluginManager.log_all_plugins()
 
-        # log environment data now
+        # plugins are initialized now: refresh the environment data (an early log
+        # rollover may have cached it without plugin data) and log it
+        self._environment_detector.run_detection()
         self._environment_detector.log_detected_environment()
 
         # initialize file manager and register it for changes in the registered plugins

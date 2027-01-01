@@ -46,8 +46,8 @@ class EnvironmentDetector(object):
             return copy.deepcopy(self._cache)
 
     def run_detection(self, notify_plugins=True):
+        environment = {}
         try:
-            environment = {}
             environment["os"] = self._detect_os()
             environment["python"] = self._detect_python()
             environment["hardware"] = self._detect_hardware()
@@ -55,19 +55,33 @@ class EnvironmentDetector(object):
             plugin_result = self._detect_from_plugins()
             if plugin_result:
                 environment["plugins"] = plugin_result
-
-            with self._cache_lock:
-                self._cache = environment
-
-            if notify_plugins:
-                self.notify_plugins()
-
-            return environment
         except Exception:
+            # keep whatever was detected so far instead of wiping the cache
             self._logger.exception("Unexpected error while detecting environment")
-            with self._cache_lock:
-                self._cache = {}
-                return self._cache
+
+        with self._cache_lock:
+            self._cache = environment
+
+        if notify_plugins:
+            self.notify_plugins()
+
+        return environment
+
+    @staticmethod
+    def _is_initialized(implementation):
+        """Plugin metadata (``_identifier``, ``_plugin_version``, ``_logger``
+        ...) is injected by the plugin manager during initialization.
+
+        Before that, e.g. when the log rolls over during startup, the
+        plugin must not be asked for environment data.
+        """
+        return getattr(implementation, "_identifier", None) is not None
+
+    @staticmethod
+    def _plugin_identifier(implementation):
+        return (
+            getattr(implementation, "_identifier", None) or type(implementation).__name__
+        )
 
     def _detect_os(self):
         return {
@@ -127,6 +141,14 @@ class EnvironmentDetector(object):
         result = {}
 
         for implementation in self._environment_plugins:
+            identifier = self._plugin_identifier(implementation)
+            if not self._is_initialized(implementation):
+                self._logger.debug(
+                    "Skipping environment data from plugin {}, "
+                    "it is not initialized yet".format(identifier)
+                )
+                continue
+
             try:
                 additional = implementation.get_additional_environment()
                 if (
@@ -134,12 +156,12 @@ class EnvironmentDetector(object):
                     and isinstance(additional, dict)
                     and len(additional)
                 ):
-                    result[implementation._identifier] = additional
+                    result[identifier] = additional
             except Exception:
                 self._logger.exception(
                     "Error while fetching additional "
-                    "environment data from plugin {}".format(implementation._identifier),
-                    extra={"plugin": implementation._identifier},
+                    "environment data from plugin {}".format(identifier),
+                    extra={"plugin": identifier},
                 )
 
         return result
@@ -172,10 +194,12 @@ class EnvironmentDetector(object):
         environment_lines = "\n".join(
             map(lambda l: "|  {}".format(l), dumped_environment.split("\n"))
         )
+        python_env = environment.get("python") or {}
+        os_env = environment.get("os") or {}
         return "Detected environment is Python {} under {} ({}). Details:\n{}".format(
-            environment["python"]["version"],
-            environment["os"]["id"].title(),
-            environment["os"]["platform"],
+            python_env.get("version", "unknown"),
+            str(os_env.get("id", "unknown")).title(),
+            os_env.get("platform", "unknown"),
             environment_lines,
         )
 
@@ -186,10 +210,19 @@ class EnvironmentDetector(object):
             environment = copy.deepcopy(self._cache)
 
         for implementation in self._environment_plugins:
+            identifier = self._plugin_identifier(implementation)
+            if not self._is_initialized(implementation):
+                self._logger.debug(
+                    "Not sending environment detection result to plugin {}, "
+                    "it is not initialized yet".format(identifier)
+                )
+                continue
+
             try:
                 implementation.on_environment_detected(environment)
             except Exception:
                 self._logger.exception(
                     "Error while sending environment "
-                    "detection result to plugin {}".format(implementation._identifier)
+                    "detection result to plugin {}".format(identifier),
+                    extra={"plugin": identifier},
                 )

@@ -161,7 +161,8 @@ jobs:
         uses: cypress-io/github-action@v6
         with:
           working-directory: tests/cypress
-          browser: chrome
+          # Chrome on the GitHub runner crashes Cypress 13 ("* is not a valid URL")
+          browser: electron
 
       - name: Stop test server
         if: always()
@@ -248,7 +249,6 @@ jobs:
           repository: OctoPrint/OctoPi-UpToDate
           event-type: octoprint_release
           client-payload: '{"version": "${{ env.OCTOPRINT_VERSION }}"}'
-
 
   # debug-e2e-local:
   #   runs-on: ubuntu-22.04
